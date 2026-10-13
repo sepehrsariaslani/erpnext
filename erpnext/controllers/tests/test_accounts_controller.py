@@ -17,38 +17,15 @@ from erpnext.buying.doctype.purchase_order.test_purchase_order import (
 	create_purchase_order,
 	prepare_data_for_internal_transfer,
 )
+from erpnext.controllers.accounts_controller import get_payment_term_details, get_payment_terms
 from erpnext.projects.doctype.project.test_project import make_project
-from erpnext.stock.doctype.item.test_item import create_item
+from erpnext.tests.permission_test_utils import (
+	as_user,
+	assert_refused_for_names,
+	assert_refused_without,
+	make_fenced_user,
+)
 from erpnext.tests.utils import ERPNextTestSuite
-
-
-def make_customer(customer_name, currency=None):
-	if not frappe.db.exists("Customer", customer_name):
-		customer = frappe.new_doc("Customer")
-		customer.customer_name = customer_name
-		customer.customer_type = "Individual"
-
-		if currency:
-			customer.default_currency = currency
-		customer.save()
-		return customer.name
-	else:
-		return customer_name
-
-
-def make_supplier(supplier_name, currency=None):
-	if not frappe.db.exists("Supplier", supplier_name):
-		supplier = frappe.new_doc("Supplier")
-		supplier.supplier_name = supplier_name
-		supplier.supplier_type = "Individual"
-		supplier.supplier_group = "All Supplier Groups"
-
-		if currency:
-			supplier.default_currency = currency
-		supplier.save()
-		return supplier.name
-	else:
-		return supplier_name
 
 
 class TestAccountsController(ERPNextTestSuite):
@@ -67,79 +44,28 @@ class TestAccountsController(ERPNextTestSuite):
 	"""
 
 	def setUp(self):
-		self.create_company()
+		self.company = "_Test Company"
+		self.company_abbr = "_TC"
+		self.cost_center = "Main - _TC"
+		self.warehouse = "Stores - _TC"
+		self.finished_warehouse = "Finished Goods - _TC"
+		self.income_account = "Sales - _TC"
+		self.expense_account = "Cost of Goods Sold - _TC"
+		self.debit_to = "Debtors - _TC"
+		self.debit_usd = "_Test Receivable USD - _TC"
+		self.debtors_usd = "_Test Receivable USD - _TC"
+		self.cash = "Cash - _TC"
+		self.creditors = "Creditors - _TC"
+		self.creditors_usd = "_Test Payable USD - _TC"
+		self.item = "_Test Item"
+		self.customer = "_Test Customer USD"
+		self.supplier = "_Test Supplier USD"
 		self.create_account()
-		self.create_item()
-		self.create_parties()
-		self.clear_old_entries()
 		frappe.flags.is_reverse_depr_entry = False
 
-	def create_company(self):
-		company_name = "_Test Company"
-		self.company_abbr = abbr = "_TC"
-		if frappe.db.exists("Company", company_name):
-			company = frappe.get_doc("Company", company_name)
-		else:
-			company = frappe.get_doc(
-				{
-					"doctype": "Company",
-					"company_name": company_name,
-					"country": "India",
-					"default_currency": "INR",
-					"create_chart_of_accounts_based_on": "Standard Template",
-					"chart_of_accounts": "Standard",
-				}
-			)
-			company = company.save()
-
-		self.company = company.name
-		self.cost_center = company.cost_center
-		self.warehouse = "Stores - " + abbr
-		self.finished_warehouse = "Finished Goods - " + abbr
-		self.income_account = "Sales - " + abbr
-		self.expense_account = "Cost of Goods Sold - " + abbr
-		self.debit_to = "Debtors - " + abbr
-		self.debit_usd = "Debtors USD - " + abbr
-		self.cash = "Cash - " + abbr
-		self.creditors = "Creditors - " + abbr
-
-	def create_item(self):
-		item = create_item(
-			item_code="_Test Notebook", is_stock_item=0, company=self.company, warehouse=self.warehouse
-		)
-		self.item = item if isinstance(item, str) else item.item_code
-
-	def create_parties(self):
-		self.create_customer()
-		self.create_supplier()
-
-	def create_customer(self):
-		self.customer = make_customer("_Test MC Customer USD", "USD")
-
-	def create_supplier(self):
-		self.supplier = make_supplier("_Test MC Supplier USD", "USD")
-
 	def create_account(self):
+		# Advance accounts are not in persistent test data — create them on demand.
 		accounts = [
-			frappe._dict(
-				{
-					"attribute_name": "debtors_usd",
-					"name": "Debtors USD",
-					"account_type": "Receivable",
-					"account_currency": "USD",
-					"parent_account": "Accounts Receivable - " + self.company_abbr,
-				}
-			),
-			frappe._dict(
-				{
-					"attribute_name": "creditors_usd",
-					"name": "Creditors USD",
-					"account_type": "Payable",
-					"account_currency": "USD",
-					"parent_account": "Accounts Payable - " + self.company_abbr,
-				}
-			),
-			# Advance accounts under Asset and Liability header
 			frappe._dict(
 				{
 					"attribute_name": "advance_received_usd",
@@ -185,6 +111,7 @@ class TestAccountsController(ERPNextTestSuite):
 		company.save()
 
 		customer = frappe.get_doc("Customer", self.customer)
+		customer.accounts = []
 		customer.append(
 			"accounts",
 			{
@@ -196,6 +123,7 @@ class TestAccountsController(ERPNextTestSuite):
 		customer.save()
 
 		supplier = frappe.get_doc("Supplier", self.supplier)
+		supplier.accounts = []
 		supplier.append(
 			"accounts",
 			{
@@ -320,18 +248,6 @@ class TestAccountsController(ERPNextTestSuite):
 			if not do_not_submit:
 				pinv.submit()
 		return pinv
-
-	def clear_old_entries(self):
-		doctype_list = [
-			"GL Entry",
-			"Payment Ledger Entry",
-			"Sales Invoice",
-			"Purchase Invoice",
-			"Payment Entry",
-			"Journal Entry",
-		]
-		for doctype in doctype_list:
-			qb.from_(qb.DocType(doctype)).delete().where(qb.DocType(doctype).company == self.company).run()
 
 	def create_payment_reconciliation(self):
 		pr = frappe.new_doc("Payment Reconciliation")
@@ -955,7 +871,7 @@ class TestAccountsController(ERPNextTestSuite):
 
 		# Create a Sales Invoice
 		sinv = frappe.new_doc("Sales Invoice")
-		sinv.customer = self.customer
+		sinv.customer = "_Test Customer"
 		sinv.company = self.company
 		sinv.currency = "INR"
 		sinv.taxes_and_charges = "_Test Tax - _TC"
@@ -971,7 +887,7 @@ class TestAccountsController(ERPNextTestSuite):
 	def test_19_fetch_taxes_based_on_item_tax_template_template(self):
 		# Create a Sales Invoice
 		sinv = frappe.new_doc("Sales Invoice")
-		sinv.customer = self.customer
+		sinv.customer = "_Test Customer"
 		sinv.company = self.company
 		sinv.currency = "INR"
 		sinv.append(
@@ -987,6 +903,34 @@ class TestAccountsController(ERPNextTestSuite):
 
 		self.assertEqual(sinv.taxes[0].account_head, "_Test Account Excise Duty - _TC")
 		self.assertEqual(sinv.total_taxes_and_charges, 5)
+
+	@ERPNextTestSuite.change_settings(
+		"Accounts Settings",
+		{"add_taxes_from_item_tax_template": 1, "add_taxes_from_taxes_and_charges_template": 0},
+	)
+	def test_19b_fetch_taxes_from_item_tax_template_purchase_invoice(self):
+		pinv = frappe.new_doc("Purchase Invoice")
+		pinv.supplier = "_Test Supplier"
+		pinv.company = self.company
+		pinv.currency = "INR"
+		item = pinv.append(
+			"items",
+			{
+				"item_code": "_Test Item",
+				"qty": 1,
+				"rate": 50,
+				"item_tax_template": "_Test Account Excise Duty @ 10 - _TC",
+			},
+		)
+
+		item_details = pinv.fetch_item_details(item)
+		pinv.add_taxes_from_item_template(item, item_details)
+
+		self.assertEqual(len(pinv.taxes), 1)
+		tax_row = pinv.taxes[0]
+		self.assertEqual(tax_row.account_head, "_Test Account Excise Duty - _TC")
+		self.assertEqual(tax_row.category, "Total")
+		self.assertEqual(tax_row.add_deduct_tax, "Add")
 
 	def test_20_journal_against_sales_invoice(self):
 		# Invoice in Foreign Currency
@@ -2474,3 +2418,72 @@ class TestAccountsController(ERPNextTestSuite):
 		si.posting_date = "2026-01-01"
 		si.save()
 		self.assertEqual(si.name, "SI-01-2026-00002")
+
+	def test_get_payment_terms_respects_user_permission(self):
+		user = make_fenced_user("payment-terms-user@example.com", ["Sales User"])
+
+		with as_user(user):
+			schedule = get_payment_terms("_Test Payment Term Template 1", nowdate(), 100, 100)
+		self.assertEqual(schedule[0].get("payment_term"), "_Test EONM")
+
+		make_fenced_user(user, ["Sales User"], [("Payment Terms Template", "_Test Payment Term Template")])
+		with as_user(user):
+			schedule = get_payment_terms("_Test Payment Term Template", nowdate(), 100, 100)
+			self.assertEqual(len(schedule), 2)
+			self.assertEqual(schedule[0].get("payment_amount"), 50)
+
+			assert_refused_without(
+				self, ["_Test EONM"], get_payment_terms, "_Test Payment Term Template 1", nowdate(), 100, 100
+			)
+
+			def build_kwargs(terms_template):
+				return {
+					"terms_template": terms_template,
+					"posting_date": nowdate(),
+					"grand_total": 100,
+					"base_grand_total": 100,
+				}
+
+			assert_refused_for_names(
+				self,
+				get_payment_terms,
+				build_kwargs,
+				[["_Test Payment Term Template 1"]],
+				type_gated=True,
+				caller_supplied=True,
+			)
+
+	def test_get_payment_term_details_respects_user_permission(self):
+		user = make_fenced_user("payment-term-details-user@example.com", ["Sales User"])
+
+		with as_user(user):
+			details = get_payment_term_details("_Test COD", nowdate(), 100, 100)
+		self.assertEqual(details.credit_days, 0)
+
+		make_fenced_user(user, ["Sales User"], [("Payment Term", "_Test N30")])
+		with as_user(user):
+			details = get_payment_term_details("_Test N30", nowdate(), 100, 100)
+			self.assertEqual(details.credit_days, 30)
+			self.assertEqual(details.payment_amount, 50)
+
+			assert_refused_without(
+				self,
+				["Day(s) after invoice date"],
+				get_payment_term_details,
+				"_Test COD",
+				nowdate(),
+				100,
+				100,
+			)
+
+			def build_kwargs(term):
+				return {"term": term, "posting_date": nowdate(), "grand_total": 100, "base_grand_total": 100}
+
+			assert_refused_for_names(
+				self,
+				get_payment_term_details,
+				build_kwargs,
+				[["_Test COD"]],
+				type_gated=True,
+				caller_supplied=True,
+			)

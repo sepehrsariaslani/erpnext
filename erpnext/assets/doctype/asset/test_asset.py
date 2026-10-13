@@ -19,6 +19,7 @@ from frappe.utils.data import add_to_date
 from erpnext.accounts.doctype.journal_entry.test_journal_entry import make_journal_entry
 from erpnext.accounts.doctype.purchase_invoice.test_purchase_invoice import make_purchase_invoice
 from erpnext.assets.doctype.asset.asset import (
+	make_asset_movement,
 	make_sales_invoice,
 	split_asset,
 	update_maintenance_status,
@@ -36,6 +37,12 @@ from erpnext.stock.doctype.purchase_receipt.purchase_receipt import (
 	make_purchase_invoice as make_invoice,
 )
 from erpnext.stock.doctype.purchase_receipt.test_purchase_receipt import make_purchase_receipt
+from erpnext.tests.permission_test_utils import (
+	as_user,
+	assert_refused_for_names,
+	assert_refused_without,
+	make_fenced_user,
+)
 from erpnext.tests.utils import ERPNextTestSuite
 
 
@@ -816,6 +823,57 @@ class TestAsset(AssetSetup):
 
 		frappe.db.set_value("Item", asset_item, "is_grouped_asset", 0)
 
+	def test_make_asset_movement_respects_location_user_permission(self):
+		inside = create_asset(asset_name="Asset Inside Location Fence", location="Test Location")
+		outside = create_asset(asset_name="Asset Outside Location Fence", location="Test Location 2")
+		fenced_user = make_fenced_user(
+			"asset_movement_fenced@example.com", ["Accounts User"], [("Location", "Test Location")]
+		)
+		unfenced_user = make_fenced_user("asset_movement_unfenced@example.com", ["Stock Manager"])
+
+		hidden = [outside.location, outside.asset_name]
+
+		with as_user(fenced_user):
+			assert_refused_without(self, hidden, make_asset_movement, [{"name": outside.name}], "Transfer")
+			assert_refused_without(
+				self,
+				hidden,
+				make_asset_movement,
+				[{"name": inside.name}, {"name": outside.name}],
+				"Transfer",
+			)
+			movement = make_asset_movement([{"name": inside.name}], "Transfer")
+
+		self.assertEqual(movement["assets"][0]["asset"], inside.name)
+		self.assertEqual(movement["assets"][0]["source_location"], "Test Location")
+
+		with as_user(unfenced_user):
+			movement = make_asset_movement([{"name": outside.name}], "Transfer")
+
+		self.assertEqual(movement["assets"][0]["asset"], outside.name)
+		self.assertEqual(movement["assets"][0]["source_location"], "Test Location 2")
+
+	def test_make_asset_movement_refuses_forbidden_missing_and_malformed_names(self):
+		inside = create_asset(asset_name="Asset Inside Location Fence", location="Test Location")
+		outside = create_asset(asset_name="Asset Outside Location Fence", location="Test Location 2")
+		fenced_user = make_fenced_user(
+			"asset_movement_fenced@example.com", ["Accounts User"], [("Location", "Test Location")]
+		)
+
+		def build_kwargs(name):
+			return {"assets": [{"name": name}], "purpose": "Transfer"}
+
+		with as_user(fenced_user):
+			assert_refused_without(
+				self,
+				[outside.location, outside.asset_name],
+				make_asset_movement,
+				**build_kwargs(outside.name),
+			)
+			assert_refused_for_names(
+				self, make_asset_movement, build_kwargs, [[inside.name, outside.name]], caller_supplied=True
+			)
+
 
 class TestDepreciationMethods(AssetSetup):
 	def setUp(self):
@@ -1390,6 +1448,47 @@ class TestDepreciationBasics(AssetSetup):
 		self.assertTrue(depr_schedule[0].journal_entry)
 		self.assertFalse(depr_schedule[1].journal_entry)
 		self.assertFalse(depr_schedule[2].journal_entry)
+
+	def test_depr_schedule_link_matches_at_currency_precision(self):
+		"""A Depreciation Schedule row whose amount carries more decimals than the
+		company currency (e.g. 25701.202 vs a JE debit of 25701.20) must still be
+		matched and stamped with the Journal Entry. Comparing at exact float
+		equality left the link NULL, so the scheduler treated the row as unposted
+		and created a duplicate Journal Entry on every run. Regression test for
+		JournalEntry.update_journal_entry_link_on_depr_schedule()."""
+		from unittest.mock import MagicMock, patch
+
+		from erpnext.accounts.doctype.journal_entry import journal_entry as journal_entry_module
+
+		posting_date = getdate("2021-06-01")
+		je = frappe.new_doc("Journal Entry")
+		je.name = "JE-DEPR-TEST"
+		je.finance_book = None
+		je.posting_date = posting_date
+
+		# JE debit is stored at company currency precision (2 dp)...
+		je_row = MagicMock()
+		je_row.debit = 25701.20
+		je_row.precision.return_value = 2
+
+		# ...while the schedule row amount carries a third decimal.
+		schedule_row = frappe._dict(
+			name="DS-ROW-1",
+			schedule_date=posting_date,
+			journal_entry=None,
+			depreciation_amount=25701.202,
+		)
+		asset = frappe._dict(name="ASSET-TEST")
+
+		with (
+			patch.object(journal_entry_module, "get_depr_schedule", return_value=[schedule_row]),
+			patch.object(frappe.db, "set_value") as mock_set_value,
+		):
+			je.update_journal_entry_link_on_depr_schedule(asset, je_row)
+
+		mock_set_value.assert_called_once_with(
+			"Depreciation Schedule", "DS-ROW-1", "journal_entry", "JE-DEPR-TEST"
+		)
 
 	def test_depr_entry_posting_when_depr_expense_account_is_an_expense_account(self):
 		"""Tests if the Depreciation Expense Account gets debited and the Accumulated Depreciation Account gets credited when the former's an Expense Account."""

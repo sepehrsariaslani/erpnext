@@ -16,8 +16,13 @@ import erpnext
 from erpnext.stock.doctype.inventory_dimension.inventory_dimension import get_inventory_dimensions
 from erpnext.stock.doctype.stock_closing_entry.stock_closing_entry import StockClosing
 from erpnext.stock.doctype.warehouse.warehouse import apply_warehouse_filter
-from erpnext.stock.report.stock_ageing.stock_ageing import FIFOSlots, get_average_age
+from erpnext.stock.report.stock_ageing.stock_ageing import (
+	FIFOSlots,
+	get_average_age,
+	normalize_fifo_queue,
+)
 from erpnext.stock.utils import add_additional_uom_columns
+from erpnext.stock.valuation_adjustment import AdjustmentNetting
 
 
 class StockBalanceFilter(TypedDict):
@@ -31,6 +36,7 @@ class StockBalanceFilter(TypedDict):
 	include_uom: str | None  # include extra info in converted UOM
 	show_stock_ageing_data: bool
 	show_variant_attributes: bool
+	show_alt_uom_balance: bool
 
 
 SLEntry = dict[str, Any]
@@ -72,6 +78,7 @@ class StockBalanceReport:
 			self.columns = self.get_columns()
 
 		self.add_additional_uom_columns()
+		self.add_alt_uom_columns()
 
 		return self.columns, self.data
 
@@ -104,6 +111,11 @@ class StockBalanceReport:
 			)
 
 	def get_entries_from_stock_closing_balance(self) -> list:
+		# The SLE query then starts from the very first entry, so loading the closing balance as
+		# opening too would count everything up to the closing date twice.
+		if self.filters.get("ignore_closing_balance"):
+			return []
+
 		stk_cl_obj = StockClosing(self.filters.company, self.from_date, self.from_date)
 		if not stk_cl_obj.last_closing_balance:
 			return []
@@ -130,7 +142,9 @@ class StockBalanceReport:
 		if not opening_entries:
 			return []
 
-		return opening_entries
+		# Batch wise rows carry no inventory dimension key either, but they share the item and
+		# warehouse group key with the item level row and would overwrite its opening.
+		return [d for d in opening_entries if not d.batch_no]
 
 	def filter_fields(self) -> list[str]:
 		fields = ["item_code", "warehouse"]
@@ -166,6 +180,7 @@ class StockBalanceReport:
 				sle.serial_and_batch_bundle,
 				sle.has_serial_no,
 				sle.voucher_detail_no,
+				sle.is_adjustment_entry,
 				item_table.item_group,
 				item_table.stock_uom,
 				item_table.item_name,
@@ -195,11 +210,12 @@ class StockBalanceReport:
 
 		# HACK: This is required to avoid causing db query in flt
 		_system_settings = frappe.get_cached_doc("System Settings")
+		adjustment_netting = AdjustmentNetting()
 		with frappe.db.unbuffered_cursor():
 			if not self.filters.get("show_stock_ageing_data"):
 				self.sle_entries = self.sle_query.run(as_dict=True, as_iterator=True)
 
-			for entry in self.sle_entries:
+			for entry in adjustment_netting.net(self.sle_entries):
 				group_by_key = self.get_group_by_key(entry)
 				if group_by_key not in self.item_warehouse_map:
 					self.initialize_data(group_by_key, entry)
@@ -280,8 +296,6 @@ class StockBalanceReport:
 			self.filters["show_warehouse_wise_stock"] = True
 			item_wise_fifo_queue = FIFOSlots(self.filters).generate()
 
-		_func = itemgetter(1)
-
 		del self.sle_entries
 
 		sre_details = self.get_sre_reserved_qty_details()
@@ -307,15 +321,7 @@ class StockBalanceReport:
 				stock_ageing_data = {"average_age": 0, "earliest_age": 0, "latest_age": 0}
 
 				if opening_fifo_queue:
-					fifo_queue = sorted(filter(_func, opening_fifo_queue), key=_func)
-					if not fifo_queue:
-						continue
-
-					to_date = self.to_date
-					stock_ageing_data["average_age"] = get_average_age(fifo_queue, to_date)
-					stock_ageing_data["earliest_age"] = date_diff(to_date, fifo_queue[0][1])
-					stock_ageing_data["latest_age"] = date_diff(to_date, fifo_queue[-1][1])
-					stock_ageing_data["fifo_queue"] = fifo_queue
+					stock_ageing_data.update(get_stock_ageing_data(opening_fifo_queue, self.to_date))
 
 				report_data.update(stock_ageing_data)
 
@@ -350,19 +356,26 @@ class StockBalanceReport:
 		for field in self.inventory_dimensions:
 			qty_dict[field] = entry.get(field)
 
-		if entry.voucher_type == "Stock Reconciliation" and (
-			not entry.batch_no or entry.serial_no or entry.serial_and_batch_bundle
+		# An adjustment entry only writes off stock value that is stranded on an item with no
+		# quantity left; it moves nothing. Its qty_after_transaction and stock_value are therefore
+		# not a statement of the balance the way a real reconciliation's are, and the write-off it
+		# carries lives solely in stock_value_difference. Treat it as the plain delta it is.
+		if (
+			entry.voucher_type == "Stock Reconciliation"
+			and not entry.is_adjustment_entry
+			and (not entry.batch_no or entry.serial_no or entry.serial_and_batch_bundle)
 		):
 			if entry.serial_no and entry.voucher_detail_no in self.stock_reco_voucher_wise_count:
 				qty_dict.opening_qty -= self.stock_reco_voucher_wise_count.get(entry.voucher_detail_no, 0)
 				qty_dict.bal_qty = 0.0
 				qty_diff = flt(entry.actual_qty)
+				value_diff = flt(entry.stock_value_difference)
 			else:
 				qty_diff = flt(entry.qty_after_transaction) - flt(qty_dict.bal_qty)
+				value_diff = flt(entry.stock_value) - flt(qty_dict.bal_val)
 		else:
 			qty_diff = flt(entry.actual_qty)
-
-		value_diff = flt(entry.stock_value_difference)
+			value_diff = flt(entry.stock_value_difference)
 
 		if entry.posting_date < self.from_date or entry.voucher_no in self.opening_vouchers.get(
 			entry.voucher_type, []
@@ -607,6 +620,87 @@ class StockBalanceReport:
 		conversion_factors = self.get_itemwise_conversion_factor()
 		add_additional_uom_columns(self.columns, self.data, self.filters.include_uom, conversion_factors)
 
+	def add_alt_uom_columns(self) -> None:
+		"""Add an alternate UOM balance column after the Balance Qty column."""
+		if not self.filters.get("show_alt_uom_balance"):
+			return
+
+		item_alt_uom_map = self.get_item_alt_uom_map()
+		if not item_alt_uom_map:
+			return
+
+		bal_qty_idx = next(
+			(
+				i
+				for i, col in enumerate(self.columns)
+				if isinstance(col, dict) and col.get("fieldname") == "bal_qty"
+			),
+			None,
+		)
+		if bal_qty_idx is None:
+			return
+
+		# Insert in reverse so "Alt UOM" name column appears before qty column
+		self.columns.insert(
+			bal_qty_idx + 1,
+			{
+				"label": _("Balance Qty (Alt UOM)"),
+				"fieldname": "alt_uom_bal_qty",
+				"fieldtype": "Float",
+				"width": 140,
+			},
+		)
+		self.columns.insert(
+			bal_qty_idx + 1,
+			{
+				"label": _("Alt UOM"),
+				"fieldname": "alt_uom",
+				"fieldtype": "Data",
+				"width": 90,
+			},
+		)
+
+		for row in self.data:
+			alt_uoms = item_alt_uom_map.get(row.item_code, [])
+			if alt_uoms:
+				uom, factor = alt_uoms[0]["uom"], flt(alt_uoms[0]["conversion_factor"])
+				row["alt_uom"] = uom
+				row["alt_uom_bal_qty"] = flt(row.get("bal_qty", 0)) / factor if factor else 0.0
+			else:
+				row["alt_uom"] = ""
+				row["alt_uom_bal_qty"] = 0.0
+
+	def get_item_alt_uom_map(self) -> dict:
+		"""Return {item_code: [{uom, conversion_factor}, ...]} for alternate UOMs (excluding stock UOM)."""
+		item_codes = list({d["item_code"] for d in self.data})
+		if not item_codes:
+			return {}
+
+		uom_detail = frappe.qb.DocType("UOM Conversion Detail")
+		item_table = frappe.qb.DocType("Item")
+
+		rows = (
+			frappe.qb.from_(uom_detail)
+			.join(item_table)
+			.on(uom_detail.parent == item_table.name)
+			.select(uom_detail.parent, uom_detail.uom, uom_detail.conversion_factor)
+			.where(
+				(uom_detail.parenttype == "Item")
+				& (uom_detail.parent.isin(item_codes))
+				& (uom_detail.uom != item_table.stock_uom)
+			)
+			.orderby(uom_detail.parent)
+			.orderby(uom_detail.idx)
+		).run(as_dict=True)
+
+		result: dict = {}
+		for row in rows:
+			result.setdefault(row.parent, [])
+			if not result[row.parent]:  # keep only the first alternate UOM (lowest idx)
+				result[row.parent].append({"uom": row.uom, "conversion_factor": row.conversion_factor})
+
+		return result
+
 	def get_itemwise_conversion_factor(self):
 		items = []
 		if self.filters.item_code or self.filters.item_group:
@@ -696,6 +790,21 @@ class StockBalanceReport:
 			row[1] = getdate(row[1])
 
 		return opening_fifo_queue
+
+
+def get_stock_ageing_data(fifo_queue: list, to_date: str) -> dict:
+	stock_ageing_data = {"average_age": 0, "earliest_age": 0, "latest_age": 0}
+	fifo_queue = sorted(filter(itemgetter(1), normalize_fifo_queue(fifo_queue)), key=itemgetter(1))
+
+	if not fifo_queue:
+		return stock_ageing_data
+
+	stock_ageing_data["average_age"] = get_average_age(fifo_queue, to_date)
+	stock_ageing_data["earliest_age"] = date_diff(to_date, fifo_queue[0][1])
+	stock_ageing_data["latest_age"] = date_diff(to_date, fifo_queue[-1][1])
+	stock_ageing_data["fifo_queue"] = fifo_queue
+
+	return stock_ageing_data
 
 
 def filter_items_with_no_transactions(

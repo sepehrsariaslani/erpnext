@@ -27,7 +27,7 @@ frappe.ui.form.on("Sales Order", {
 			let color;
 			if (!doc.qty && frm.doc.has_unit_price_items) {
 				color = "yellow";
-			} else if (doc.stock_qty <= doc.actual_qty) {
+			} else if (doc.stock_qty - doc.delivered_qty <= doc.actual_qty) {
 				color = "green";
 			} else {
 				color = "orange";
@@ -158,6 +158,11 @@ frappe.ui.form.on("Sales Order", {
 							frm.set_df_property("reserve_stock", "read_only", 1);
 							frm.set_df_property("reserve_stock", "hidden", 1);
 							frm.fields_dict.items.grid.update_docfield_property("reserve_stock", "hidden", 1);
+							frm.fields_dict.items.grid.update_docfield_property(
+								"ensure_delivery_based_on_produced_serial_no",
+								"hidden",
+								1
+							);
 							frm.fields_dict.items.grid.update_docfield_property(
 								"reserve_stock",
 								"default",
@@ -1070,7 +1075,8 @@ erpnext.selling.SalesOrderController = class SalesOrderController extends erpnex
 
 					// sales invoice
 					if (
-						(flt(doc.per_billed) < 100 && frappe.model.can_create("Sales Invoice")) ||
+						(doc.__onload?.has_potentially_billable_items &&
+							frappe.model.can_create("Sales Invoice")) ||
 						doc.is_subcontracted
 					) {
 						this.frm.add_custom_button(

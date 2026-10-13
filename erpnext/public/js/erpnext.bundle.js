@@ -1,4 +1,3 @@
-import "./conf";
 import "./utils";
 import "./stock_reservation";
 import "./queries";
@@ -37,6 +36,5 @@ import "./utils/demo.js";
 import "./financial_statements.js";
 import "./sales_trends_filters.js";
 import "./purchase_trends_filters.js";
-import "./utils/naming_series.js";
 
 // import { sum } from 'frappe/public/utils/util.js'

@@ -3,8 +3,10 @@
  "allow_import": 1,
  "autoname": "field:batch_id",
  "creation": "2013-03-05 14:50:38",
+ "description": "A group of units of an item made or received together.",
  "doctype": "DocType",
  "document_type": "Setup",
+ "documentation": "https://docs.frappe.io/erpnext/user/manual/en/batch",
  "engine": "InnoDB",
  "field_order": [
   "sb_batch",
@@ -19,6 +21,7 @@
   "stock_uom",
   "expiry_date",
   "use_batchwise_valuation",
+  "allow_negative_stock_for_batch",
   "disabled",
   "source",
   "column_break_9",
@@ -57,8 +60,10 @@
   {
    "fieldname": "item",
    "fieldtype": "Link",
+   "in_global_search": 1,
    "in_standard_filter": 1,
    "label": "Item",
+   "link_filters": "[\n    [\"Item\", \"has_batch_no\", \"=\", 1],\n    [\"Item\", \"is_stock_item\", \"=\", 1]\n]",
    "oldfieldname": "item",
    "oldfieldtype": "Link",
    "options": "Item",
@@ -83,6 +88,7 @@
    "default": "Today",
    "fieldname": "manufacturing_date",
    "fieldtype": "Date",
+   "in_import_template": 1,
    "label": "Manufacturing Date"
   },
   {
@@ -92,6 +98,7 @@
   {
    "fieldname": "expiry_date",
    "fieldtype": "Date",
+   "in_import_template": 1,
    "label": "Expiry Date",
    "oldfieldname": "expiry_date",
    "oldfieldtype": "Date"
@@ -198,14 +205,22 @@
   {
    "fieldname": "column_break_xrll",
    "fieldtype": "Column Break"
+  },
+  {
+   "default": "0",
+   "description": "If enabled, the system will allow negative stock entries for this batch, overriding the 'Allow negative stock for Batch' setting in Stock Settings. This may lead to incorrect valuation rates, so it is recommended to avoid using this option.",
+   "fieldname": "allow_negative_stock_for_batch",
+   "fieldtype": "Check",
+   "label": "Allow Negative Stock for Batch",
+   "no_copy": 1
   }
  ],
- "icon": "fa fa-archive",
+ "icon": "layers",
  "idx": 1,
  "image_field": "image",
  "links": [],
  "max_attachments": 5,
- "modified": "2026-04-17 12:45:34.810373",
+ "modified": "2026-09-30 23:24:44.044604",
  "modified_by": "Administrator",
  "module": "Stock",
  "name": "Batch",
@@ -224,10 +239,63 @@
    "role": "Item Manager",
    "share": 1,
    "write": 1
+  },
+  {
+   "role": "Accounts Manager",
+   "select": 1
+  },
+  {
+   "role": "Accounts User",
+   "select": 1
+  },
+  {
+   "role": "Delivery Manager",
+   "select": 1
+  },
+  {
+   "role": "Delivery User",
+   "select": 1
+  },
+  {
+   "role": "Maintenance Manager",
+   "select": 1
+  },
+  {
+   "role": "Maintenance User",
+   "select": 1
+  },
+  {
+   "role": "Manufacturing Manager",
+   "select": 1
+  },
+  {
+   "role": "Manufacturing User",
+   "select": 1
+  },
+  {
+   "role": "Purchase Master Manager",
+   "select": 1
+  },
+  {
+   "role": "Quality Manager",
+   "select": 1
+  },
+  {
+   "role": "Sales Manager",
+   "select": 1
+  },
+  {
+   "role": "Sales Master Manager",
+   "select": 1
+  },
+  {
+   "role": "Sales User",
+   "select": 1
   }
  ],
  "quick_entry": 1,
  "row_format": "Dynamic",
+ "show_name_in_global_search": 1,
  "sort_field": "creation",
  "sort_order": "DESC",
  "states": [],
