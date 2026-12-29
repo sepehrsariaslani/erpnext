@@ -1071,19 +1071,48 @@ class GrossProfitGenerator:
 	def prepare_vouchers_to_ignore(self):
 		self.vouchers_to_ignore = tuple(row["parent"] for row in self.si_list)
 
+	def get_delivery_note_cost(self, item):
+		"""Prefer the posted stock movement for a linked delivery line.
+
+		The Delivery Note Item's incoming_rate is a cached rate and can differ
+		from the stock ledger after valuation changes. Match the exact voucher
+		line, item and warehouse; retain the legacy estimate when the ledger
+		cannot account for the entire movement (e.g. a non-stock/bundle line).
+		"""
+		stock_qty = flt(item.stock_qty)
+		entries = [
+			sle
+			for sle in self.get_stock_ledger_entries(item.item_code, item.warehouse)
+			if sle.voucher_type == "Delivery Note"
+			and sle.voucher_no == item.parent
+			and sle.voucher_detail_no == item.name
+		]
+		if (
+			entries
+			and stock_qty
+			and not flt(sum(flt(sle.qty) for sle in entries) + stock_qty, 9)
+			and all(sle.stock_value_difference is not None for sle in entries)
+		):
+			# Outgoing stock has a negative value difference; returns reverse it.
+			return -sum(flt(sle.stock_value_difference) for sle in entries)
+
+		return stock_qty * flt(item.incoming_rate)
+
 	def get_delivery_notes(self):
 		self.delivery_notes = frappe._dict({})
 		if self.si_list:
-			from frappe.query_builder.functions import Sum
-
 			invoices = [x.parent for x in self.si_list]
 			dni = qb.DocType("Delivery Note Item")
 			delivery_notes = (
 				qb.from_(dni)
 				.select(
+					dni.name,
+					dni.parent,
+					dni.item_code,
+					dni.warehouse,
 					dni.si_detail,
-					Sum(dni.stock_qty * dni.incoming_rate).as_("total_incoming_value"),
-					Sum(dni.stock_qty).as_("total_qty"),
+					dni.stock_qty,
+					dni.incoming_rate,
 				)
 				.where(
 					(dni.docstatus == 1)
@@ -1091,12 +1120,15 @@ class GrossProfitGenerator:
 					& (dni.si_detail.isnotnull())
 					& (dni.si_detail != "")
 				)
-				.groupby(dni.si_detail)
 				.run(as_dict=True)
 			)
 
-			for entry in delivery_notes:
-				self.delivery_notes[entry.si_detail] = entry
+			for item in delivery_notes:
+				entry = self.delivery_notes.setdefault(
+					item.si_detail, frappe._dict(total_incoming_value=0.0, total_qty=0.0)
+				)
+				entry.total_incoming_value += self.get_delivery_note_cost(item)
+				entry.total_qty += flt(item.stock_qty)
 
 	def group_items_by_invoice(self):
 		"""
@@ -1202,6 +1234,7 @@ class GrossProfitGenerator:
 						sle.voucher_no,
 						sle.voucher_detail_no,
 						sle.stock_value,
+						sle.stock_value_difference,
 						sle.warehouse,
 						sle.actual_qty.as_("qty"),
 					)

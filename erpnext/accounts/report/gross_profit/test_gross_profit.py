@@ -4,7 +4,7 @@ from frappe.utils import add_days, flt, get_first_day, get_last_day, nowdate
 
 from erpnext.accounts.doctype.sales_invoice.sales_invoice import make_delivery_note, make_sales_return
 from erpnext.accounts.doctype.sales_invoice.test_sales_invoice import create_sales_invoice
-from erpnext.accounts.report.gross_profit.gross_profit import execute
+from erpnext.accounts.report.gross_profit.gross_profit import GrossProfitGenerator, execute
 from erpnext.stock.doctype.delivery_note.delivery_note import make_sales_invoice
 from erpnext.stock.doctype.delivery_note.test_delivery_note import create_delivery_note
 from erpnext.stock.doctype.item.test_item import create_item
@@ -199,6 +199,51 @@ class TestGrossProfit(ERPNextTestSuite):
 		gp_entry = [x for x in data if x.parent_invoice == sinv.name]
 		report_output = {k: v for k, v in gp_entry[0].items() if k in expected_entry_with_dn}
 		self.assertEqual(report_output, expected_entry_with_dn)
+
+		# A cached Delivery Note rate can diverge from the posted stock movement.
+		# Change only this synthetic row, not its Stock Ledger Entry or GL.
+		frappe.db.set_value("Delivery Note Item", dn.items[0].name, "incoming_rate", 1000)
+		_, data = execute(filters=filters)
+		gp_entry = [x for x in data if x.parent_invoice == sinv.name]
+		self.assertEqual(len(gp_entry), 1)
+		self.assertEqual(gp_entry[0].buying_amount, 100.0)
+		self.assertEqual(gp_entry[0].valuation_rate, 100.0)
+		self.assertEqual(gp_entry[0].gross_profit, 0.0)
+
+	def test_linked_delivery_cost_uses_only_matching_ledger_movements(self):
+		generator = GrossProfitGenerator.__new__(GrossProfitGenerator)
+		item = frappe._dict(
+			name="delivery-line",
+			parent="delivery",
+			item_code="sample-item",
+			warehouse="sample-warehouse",
+			stock_qty=30,
+			incoming_rate=1300,
+		)
+		movement = frappe._dict(
+			voucher_type="Delivery Note",
+			voucher_no=item.parent,
+			voucher_detail_no=item.name,
+			qty=-30,
+			stock_value_difference=-3900,
+		)
+		unrelated = frappe._dict(movement, voucher_detail_no="other-line", stock_value_difference=-9000)
+		generator.get_stock_ledger_entries = lambda *args: [movement, unrelated]
+		self.assertEqual(generator.get_delivery_note_cost(item), 3900)
+
+		# Zero is a valid posted cost, distinct from a missing movement.
+		movement.stock_value_difference = 0
+		self.assertEqual(generator.get_delivery_note_cost(item), 0)
+
+		# An incomplete movement must not replace the entire line's estimate.
+		movement.qty = -10
+		self.assertEqual(generator.get_delivery_note_cost(item), 39000)
+
+		# A return reverses the sign of the posted cost.
+		item.stock_qty = -30
+		movement.qty = 30
+		movement.stock_value_difference = 3900
+		self.assertEqual(generator.get_delivery_note_cost(item), -3900)
 
 	def test_bundled_delivery_note_with_different_warehouses(self):
 		"""
